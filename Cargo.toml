@@ -1,0 +1,24 @@
+[package]
+name = "startcommands"
+description = "Independent Rust/WASM server automation plugin for BeichenMC with delayed startup and join console/player commands."
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

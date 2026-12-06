@@ -1,0 +1,14 @@
+# startcommands — Delayed startup and join console/player commands.
+# Config: plugins/startcommands/config.yml
+commands = ["ajstartcommands"]
+
+command-permission-op = 2
+
+[server]
+allow-console-commands = true
+
+[command-permissions]
+"ajstartcommands" = "ajstartcommands.reload"
+
+[permissions]
+"ajstartcommands.reload" = "op"
