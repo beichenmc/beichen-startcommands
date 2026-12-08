@@ -2,7 +2,7 @@
 
 Independent Rust/WASM server automation plugin for BeichenMC with `/ajstartcommands`-compatible commands, flags, and YAML config (delayed startup and join console/player commands).
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 
