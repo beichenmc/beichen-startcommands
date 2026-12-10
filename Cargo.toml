@@ -1,7 +1,7 @@
 [package]
 name = "startcommands"
 description = "Independent Rust/WASM server automation plugin for BeichenMC with delayed startup and join console/player commands."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false

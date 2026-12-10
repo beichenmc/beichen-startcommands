@@ -56,6 +56,25 @@ struct ParsedCommand {
     command: String,
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn render_command(template: &str, player_name: &str, player_uuid: &str) -> String {
+    template
+        .replace("{PLAYER}", player_name)
+        .replace("%player%", player_name)
+        .replace("{UUID}", player_uuid)
+        .replace("%uuid%", player_uuid)
+}
+
 fn parse_entry(raw: &str) -> Option<ParsedCommand> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -70,9 +89,8 @@ fn parse_entry(raw: &str) -> Option<ParsedCommand> {
     let mut rest = trimmed;
     while let Some((prefix, after)) = rest.split_once(';') {
         let p = prefix.trim();
-        let consumed = if let Some(v) = p
-            .strip_prefix("d=")
-            .or_else(|| p.strip_prefix("delay="))
+        let consumed = if let Some(v) = strip_prefix_ascii_ci(p, "d=")
+            .or_else(|| strip_prefix_ascii_ci(p, "delay="))
         {
             if let Ok(secs) = v.trim().parse::<f64>()
                 && secs.is_finite()
@@ -89,7 +107,7 @@ fn parse_entry(raw: &str) -> Option<ParsedCommand> {
         } else if p.eq_ignore_ascii_case("p") || p.eq_ignore_ascii_case("player") {
             as_player = true;
             true
-        } else if let Some(v) = p.strip_prefix("perm=") {
+        } else if let Some(v) = strip_prefix_ascii_ci(p, "perm=") {
             let v = v.trim();
             if !v.is_empty() {
                 perm = Some(v.to_string());
@@ -97,7 +115,9 @@ fn parse_entry(raw: &str) -> Option<ParsedCommand> {
             } else {
                 false
             }
-        } else if let Some(v) = p.strip_prefix("w=").or_else(|| p.strip_prefix("world=")) {
+        } else if let Some(v) = strip_prefix_ascii_ci(p, "w=")
+            .or_else(|| strip_prefix_ascii_ci(p, "world="))
+        {
             let v = v.trim();
             if !v.is_empty() {
                 world = Some(v.to_string());
@@ -225,13 +245,16 @@ impl Guest for StartCommandsPlugin {
         let Event::PlayerJoin(ref ev) = event else {
             return event;
         };
-        let mut guard = RUNTIME.lock();
-        let Some(rt) = guard.as_mut() else {
-            return event;
+        let cmds = {
+            let guard = RUNTIME.lock();
+            let Some(rt) = guard.as_ref() else {
+                return event;
+            };
+            if handler != rt.join_handler || rt.join_cmds.is_empty() {
+                return event;
+            }
+            rt.join_cmds.clone()
         };
-        if handler != rt.join_handler || rt.join_cmds.is_empty() {
-            return event;
-        }
         let Some(info) = server::get_player_info(&ev.player) else {
             return event;
         };
@@ -241,7 +264,6 @@ impl Guest for StartCommandsPlugin {
             storage::set(&seen_key, b"1");
         }
 
-        let cmds = rt.join_cmds.clone();
         for entry in cmds {
             if entry.first_join_only && !is_first_join {
                 continue;
@@ -260,10 +282,7 @@ impl Guest for StartCommandsPlugin {
             {
                 continue;
             }
-            let rendered = entry
-                .command
-                .replace("{PLAYER}", &info.name)
-                .replace("%player%", &info.name);
+            let rendered = render_command(&entry.command, &info.name, &info.uuid);
             let act = if entry.as_player {
                 ScheduledAction::Player {
                     uuid: info.uuid.clone(),
@@ -282,7 +301,10 @@ impl Guest for StartCommandsPlugin {
                     }
                 }
             } else {
-                schedule_action(rt, entry.delay_ticks, act);
+                let id = scheduler::run_task_later(entry.delay_ticks.max(1));
+                if let Some(rt) = RUNTIME.lock().as_mut() {
+                    rt.pending.insert(id, act);
+                }
             }
         }
         event
@@ -394,5 +416,33 @@ mod tests {
         assert_eq!(b.perm.as_deref(), Some("vip.join"));
         assert_eq!(b.world.as_deref(), Some("overworld"));
         assert_eq!(b.command, "kit starter {PLAYER}");
+    }
+
+    #[test]
+    fn parses_case_insensitive_flags_and_rejects_empty_or_invalid() {
+        let c = parse_entry("F;P;DELAY=1.5;PERM=rank.vip;WORLD=the_nether;say hi").unwrap();
+        assert_eq!(c.delay_ticks, 30);
+        assert!(c.first_join_only);
+        assert!(c.as_player);
+        assert_eq!(c.perm.as_deref(), Some("rank.vip"));
+        assert_eq!(c.world.as_deref(), Some("the_nether"));
+        assert_eq!(c.command, "say hi");
+
+        assert!(parse_entry("").is_none());
+        assert!(parse_entry("   ").is_none());
+        assert!(parse_entry("d=5;/").is_none());
+
+        // Negative or non-numeric delay is not consumed as a flag.
+        let neg = parse_entry("d=-1;say raw").unwrap();
+        assert_eq!(neg.delay_ticks, 0);
+        assert_eq!(neg.command, "d=-1;say raw");
+    }
+
+    #[test]
+    fn renders_player_and_uuid_placeholders() {
+        assert_eq!(
+            render_command("give {PLAYER} apple %player% {UUID} %uuid%", "Steve", "u-123"),
+            "give Steve apple Steve u-123 u-123"
+        );
     }
 }
