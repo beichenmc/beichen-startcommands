@@ -225,13 +225,16 @@ impl Guest for StartCommandsPlugin {
         let Event::PlayerJoin(ref ev) = event else {
             return event;
         };
-        let mut guard = RUNTIME.lock();
-        let Some(rt) = guard.as_mut() else {
-            return event;
+        let cmds = {
+            let guard = RUNTIME.lock();
+            let Some(rt) = guard.as_ref() else {
+                return event;
+            };
+            if handler != rt.join_handler || rt.join_cmds.is_empty() {
+                return event;
+            }
+            rt.join_cmds.clone()
         };
-        if handler != rt.join_handler || rt.join_cmds.is_empty() {
-            return event;
-        }
         let Some(info) = server::get_player_info(&ev.player) else {
             return event;
         };
@@ -241,7 +244,6 @@ impl Guest for StartCommandsPlugin {
             storage::set(&seen_key, b"1");
         }
 
-        let cmds = rt.join_cmds.clone();
         for entry in cmds {
             if entry.first_join_only && !is_first_join {
                 continue;
@@ -281,7 +283,7 @@ impl Guest for StartCommandsPlugin {
                         let _ = player::perform_command(&uuid, &command);
                     }
                 }
-            } else {
+            } else if let Some(rt) = RUNTIME.lock().as_mut() {
                 schedule_action(rt, entry.delay_ticks, act);
             }
         }
