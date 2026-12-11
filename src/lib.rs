@@ -150,9 +150,22 @@ fn parse_entry(raw: &str) -> Option<ParsedCommand> {
     })
 }
 
+const PERM_RETRY_DELAY_TICKS: u32 = 10;
+
 enum ScheduledAction {
     Console(String),
-    Player { uuid: String, command: String },
+    Player {
+        uuid: String,
+        command: String,
+    },
+    /// Deferred permission-gated join command retry while async permissions load.
+    PermGatedJoin {
+        uuid: String,
+        perm: String,
+        as_player: bool,
+        command: String,
+        delay_ticks: u32,
+    },
 }
 
 #[derive(Default)]
@@ -268,11 +281,6 @@ impl Guest for StartCommandsPlugin {
             if entry.first_join_only && !is_first_join {
                 continue;
             }
-            if let Some(ref node) = entry.perm
-                && !player::has_permission(&info.uuid, node)
-            {
-                continue;
-            }
             if let Some(ref w) = entry.world
                 && !info.world.eq_ignore_ascii_case(w)
                 && !info
@@ -283,6 +291,25 @@ impl Guest for StartCommandsPlugin {
                 continue;
             }
             let rendered = render_command(&entry.command, &info.name, &info.uuid);
+            if let Some(ref node) = entry.perm
+                && !player::has_permission(&info.uuid, node)
+            {
+                // Defer briefly so first-time joins waiting on async permissions are not dropped.
+                let id = scheduler::run_task_later(PERM_RETRY_DELAY_TICKS);
+                if let Some(rt) = RUNTIME.lock().as_mut() {
+                    rt.pending.insert(
+                        id,
+                        ScheduledAction::PermGatedJoin {
+                            uuid: info.uuid.clone(),
+                            perm: node.clone(),
+                            as_player: entry.as_player,
+                            command: rendered,
+                            delay_ticks: entry.delay_ticks,
+                        },
+                    );
+                }
+                continue;
+            }
             let act = if entry.as_player {
                 ScheduledAction::Player {
                     uuid: info.uuid.clone(),
@@ -299,6 +326,7 @@ impl Guest for StartCommandsPlugin {
                     ScheduledAction::Player { uuid, command } => {
                         let _ = player::perform_command(&uuid, &command);
                     }
+                    ScheduledAction::PermGatedJoin { .. } => {}
                 }
             } else {
                 let id = scheduler::run_task_later(entry.delay_ticks.max(1));
@@ -389,6 +417,41 @@ impl Guest for StartCommandsPlugin {
                 ScheduledAction::Player { uuid, command } => {
                     if server::get_player_info(&uuid).is_some() {
                         let _ = player::perform_command(&uuid, &command);
+                    }
+                }
+                ScheduledAction::PermGatedJoin {
+                    uuid,
+                    perm,
+                    as_player,
+                    command,
+                    delay_ticks,
+                } => {
+                    if server::get_player_info(&uuid).is_none()
+                        || !player::has_permission(&uuid, &perm)
+                    {
+                        return;
+                    }
+                    let remaining = delay_ticks.saturating_sub(PERM_RETRY_DELAY_TICKS);
+                    let next = if as_player {
+                        ScheduledAction::Player { uuid, command }
+                    } else {
+                        ScheduledAction::Console(command)
+                    };
+                    if remaining == 0 {
+                        match next {
+                            ScheduledAction::Console(c) => {
+                                server::run_command_as_console(&c);
+                            }
+                            ScheduledAction::Player { uuid, command } => {
+                                let _ = player::perform_command(&uuid, &command);
+                            }
+                            ScheduledAction::PermGatedJoin { .. } => {}
+                        }
+                    } else {
+                        let id = scheduler::run_task_later(remaining);
+                        if let Some(rt) = RUNTIME.lock().as_mut() {
+                            rt.pending.insert(id, next);
+                        }
                     }
                 }
             }
