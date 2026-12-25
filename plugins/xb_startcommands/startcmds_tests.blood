@@ -1,0 +1,375 @@
+namespace xb_startcommands
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "parse_rule handles delay, first-join, run-as-player, perm, and slashes" {
+    let r1 = parse_rule("d=5;/gamerule doDaylightCycle false")
+    assert r1 is .Some(p1)
+        && p1.delay_ticks == 100u64
+        && !p1.first_join_only
+        && !p1.as_player
+        && p1.perm.is_none()
+        && p1.command == "gamerule doDaylightCycle false"
+
+    let r2 = parse_rule("f;p;perm=vip.join;d=1.5; /say Hello {PLAYER}!")
+    assert r2 is .Some(p2)
+        && p2.delay_ticks == 30u64
+        && p2.first_join_only
+        && p2.as_player
+        && p2.perm is .Some(node) && node == "vip.join"
+        && p2.command == "say Hello {PLAYER}!"
+
+    let r3 = parse_rule("D=2;FIRST;PLAYER;PERM=staff.hi;msg {PLAYER} hi;there")
+    assert r3 is .Some(p3)
+        && p3.delay_ticks == 40u64
+        && p3.first_join_only
+        && p3.as_player
+        && p3.perm is .Some(n3) && n3 == "staff.hi"
+        && p3.command == "msg {PLAYER} hi;there"
+
+    assert parse_rule("").is_none()
+    assert parse_rule("   ").is_none()
+    assert parse_rule("f;p;///").is_none()
+    assert parse_rule("d=0;say now") is .Some(p4) && p4.delay_ticks == 0u64 && p4.command == "say now"
+    assert parse_rule("d=999999;say cap") is .Some(p5) && p5.delay_ticks == MAX_DELAY_TICKS
+    assert parse_rule("d=-5;say bad") is .Some(p6) && p6.delay_ticks == 0u64 && p6.command == "d=-5;say bad"
+}
+
+test "delayed start command schedules and fires on HOT_EVENT_TASK" {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert add_rule(mut ctx, KEY_START_CMDS, "d=5;gamerule doDaylightCycle false")
+    assert add_rule(mut ctx, KEY_START_CMDS, "say Server online")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_SERVER_START, 1u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 2
+    assert ctx.actions[0] is .ScheduleAfter { delay_ticks, tag }
+        && delay_ticks == 100u64
+        && tag == "sc:1"
+    assert ctx.actions[1] is .RunConsoleCommand { command }
+        && command == "say Server online"
+    assert ctx.kv.get_view("pend:sc:1") is .Some(v) && v == "gamerule doDaylightCycle false"
+    assert count_pending_tasks(ctx) == 1u64
+
+    // Unrelated task tag does not consume pend:sc:1
+    ctx.prepare_event(xb_api.HOT_EVENT_TASK, 50u64, 0u64)
+    ctx.text_arg = "other:99"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+    assert ctx.kv.contains("pend:sc:1")
+
+    // Matching task tag fires console command and cleans up key
+    ctx.prepare_event(xb_api.HOT_EVENT_TASK, 101u64, 0u64)
+    ctx.text_arg = "sc:1"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .RunConsoleCommand { command }
+        && command == "gamerule doDaylightCycle false"
+    assert !ctx.kv.contains("pend:sc:1")
+    assert count_pending_tasks(ctx) == 0u64
+
+    // Firing same tag again is a no-op
+    ctx.prepare_event(xb_api.HOT_EVENT_TASK, 102u64, 0u64)
+    ctx.text_arg = "sc:1"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+test "join commands substitute PLAYER, honor first-join f;, and gate perm=" {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert add_rule(mut ctx, KEY_JOIN_CMDS, "f;say Welcome {PLAYER}!")
+    assert add_rule(mut ctx, KEY_JOIN_CMDS, "d=2;tell {PLAYER} enjoy %uuid%")
+    assert add_rule(mut ctx, KEY_JOIN_CMDS, "perm=vip.greet;say VIP {PLAYER} arrived")
+
+    // First join by non-op Alice (no vip.greet)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 10u64, 1u64)
+    ctx.actor_name = "Alice"
+    ctx.actor_uuid = "uuid-alice"
+    ctx.actor_op_level = 0u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.flags.lookup("seen:alice") is .Some(seen1) && seen1
+    assert ctx.actions.len() == 2
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say Welcome Alice!"
+    assert ctx.actions[1] is .ScheduleAfter { delay_ticks, tag } && delay_ticks == 40u64 && tag == "sc:1"
+    assert ctx.kv.get_view("pend:sc:1") is .Some(pv) && pv == "tell Alice enjoy uuid-alice"
+
+    // Second join by Alice (different casing!) with explicit vip.greet flag:
+    // f; rule must NOT fire again, d=2 and perm= rules MUST fire.
+    ctx.flags.insert(xb_api.own_str("perm:alice:vip.greet"), true)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 50u64, 1u64)
+    ctx.actor_name = "ALICE"
+    ctx.actor_uuid = "uuid-alice"
+    ctx.actor_op_level = 0u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 2
+    assert ctx.actions[0] is .ScheduleAfter { delay_ticks, tag } && delay_ticks == 40u64 && tag == "sc:2"
+    assert ctx.actions[1] is .RunConsoleCommand { command } && command == "say VIP ALICE arrived"
+
+    // First join by op Bob (op level 2 bypasses perm= fallback)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 60u64, 2u64)
+    ctx.actor_name = "Bob"
+    ctx.actor_uuid = "uuid-bob"
+    ctx.actor_op_level = 2u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.flags.lookup("seen:bob") is .Some(seen2) && seen2
+    assert ctx.actions.len() == 3
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say Welcome Bob!"
+    assert ctx.actions[2] is .RunConsoleCommand { command } && command == "say VIP Bob arrived"
+}
+
+test "ajstartcommands add list reload clear runstart and op check" {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Unrelated command is ignored
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/help"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert ctx.reply_text.is_empty()
+
+    // Non-op is denied
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
+    ctx.actor_op_level = 1u8
+    ctx.text_arg = "/ajstartcommands list"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("denied")
+
+    // addstart + addjoin (via both aliases)
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/ajstartcommands addstart d=5;say hi"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Added start rule #1")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/startcommands addjoin f;perm=vip;say Yo {PLAYER}"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Added join rule #1")
+
+    // list shows formatted flags
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 5u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/ajstartcommands list"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("start=1 join=1 pending=0")
+    assert ctx.reply_text.contains("[d=100t] say hi")
+    assert ctx.reply_text.contains("[f perm=vip] say Yo {PLAYER}")
+
+    // runstart schedules the start rule
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 6u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/ajstartcommands runstart"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .ScheduleAfter { delay_ticks, tag } && delay_ticks == 100u64 && tag == "sc:1"
+
+    // Record seen flag, reload, and verify all state survives live reload
+    ctx.flags.insert(xb_api.own_str("seen:steve"), true)
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 7u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert list_len(ctx, KEY_START_CMDS) == 1u64
+    assert list_len(ctx, KEY_JOIN_CMDS) == 1u64
+    assert count_pending_tasks(ctx) == 1u64
+    assert ctx.flags.lookup("seen:steve") is .Some(st) && st
+
+    // /ajstartcommands reload preserves state and reports counts
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 8u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/ajstartcommands reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("start=1, join=1, pending=1")
+
+    // Pending task from before reload still executes afterwards
+    ctx.prepare_event(xb_api.HOT_EVENT_TASK, 106u64, 1u64)
+    ctx.text_arg = "sc:1"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say hi"
+
+    // clear empties rule lists
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 107u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "/ajstartcommands clear"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Cleared 1 start and 1 join rules.")
+    assert list_len(ctx, KEY_START_CMDS) == 0u64
+    assert list_len(ctx, KEY_JOIN_CMDS) == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_normal_tick(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "normal tick allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 1u64)
+    assert run_normal_tick(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn fuzz_player_name(idx: u64) -> str {
+    if idx == 0u64 { "Alice" }
+    else if idx == 1u64 { "Bob" }
+    else if idx == 2u64 { "Charlie" }
+    else { "Dana" }
+}
+
+priv fn run_startcmds_fuzz_ops(ops: [u8]) -> (u64, u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    let seen_local: Vec<bool> = [false, false, false, false]
+    let pending_tags: Vec<str> = []
+    let executed: u64 = 0u64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert add_rule(mut ctx, KEY_START_CMDS, "d=2;say boot")
+    assert add_rule(mut ctx, KEY_JOIN_CMDS, "f;say first {PLAYER}")
+    assert add_rule(mut ctx, KEY_JOIN_CMDS, "d=1;say delay {PLAYER}")
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 5u64
+        let p_idx = (b / 5u64) % 4u64
+        let pname = fuzz_player_name(p_idx)
+
+        if op == 0u64 {
+            // Player join
+            let expect_first = !seen_local[p_idx]
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, step, 1u64)
+            ctx.actor_name = pname
+            ctx.actor_uuid = "u"
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            if expect_first {
+                seen_local[p_idx] = true
+                assert ctx.actions.len() == 2
+                executed += 1u64
+                if ctx.actions[1] is .ScheduleAfter { tag, .. } {
+                    pending_tags.push(xb_api.own_str(tag))
+                }
+            } else {
+                assert ctx.actions.len() == 1
+                if ctx.actions[0] is .ScheduleAfter { tag, .. } {
+                    pending_tags.push(xb_api.own_str(tag))
+                }
+            }
+        } else if op == 1u64 {
+            // Server start
+            ctx.prepare_event(xb_api.HOT_EVENT_SERVER_START, step, 1u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert ctx.actions.len() == 1
+            if ctx.actions[0] is .ScheduleAfter { tag, .. } {
+                pending_tags.push(xb_api.own_str(tag))
+            }
+        } else if op == 2u64 {
+            // Fire most recently queued pending task if present
+            if !pending_tags.is_empty() {
+                let tag = pending_tags.pop() catch {
+                    NotFound { .. } => {
+                        assert false
+                        return (0u64, 0u64, 0u64, 0u64)
+                    },
+                }
+                ctx.prepare_event(xb_api.HOT_EVENT_TASK, step, 1u64)
+                ctx.text_arg = tag
+                assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+                assert ctx.actions.len() == 1
+                assert ctx.actions[0] is .RunConsoleCommand { .. }
+                executed += 1u64
+            }
+        } else if op == 3u64 {
+            // Hot reload must preserve pending count and rules
+            let before_pend = count_pending_tasks(ctx)
+            let before_starts = list_len(ctx, KEY_START_CMDS)
+            let before_joins = list_len(ctx, KEY_JOIN_CMDS)
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 1u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert count_pending_tasks(ctx) == before_pend
+            assert list_len(ctx, KEY_START_CMDS) == before_starts
+            assert list_len(ctx, KEY_JOIN_CMDS) == before_joins
+        } else {
+            // /ajstartcommands reload / list
+            ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, step, 1u64)
+            ctx.actor_op_level = 2u8
+            ctx.text_arg = if p_idx < 2u64 { "/ajstartcommands reload" } else { "/ajstartcommands list" }
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert ctx.handled_command
+            assert !ctx.reply_text.is_empty()
+        }
+        assert count_pending_tasks(ctx) == pending_tags.len()
+    }
+
+    (executed, count_pending_tasks(ctx), ctx.reload_count, ctx.events_handled)
+}
+
+test "fuzz startcommands queue first-join and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_startcmds_fuzz_ops(ops.view_of())
+    let r2 = run_startcmds_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}
+
+test "refuses p; rules, validates actor_name, and caps pending queue at 256" {
+    let ctx = xb_api.HotPluginContext.new("xb_startcommands")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // p; / player; rules refused cleanly in add_rule and admin command
+    assert !add_rule(mut ctx, KEY_JOIN_CMDS, "p;say hi")
+    assert !add_rule(mut ctx, KEY_START_CMDS, "player;say hi")
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = xb_api.own_str("/ajstartcommands addjoin p;say hi")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text.contains("Refused")
+    assert list_len(ctx, KEY_JOIN_CMDS) == 0u64
+
+    // Pre-existing p; rule in list is skipped on dispatch (no silent console escalation)
+    ctx.lists.insert(xb_api.own_str(KEY_JOIN_CMDS), [xb_api.own_str("p;say escalated"), xb_api.own_str("say welcome {PLAYER}")])
+    assert !is_valid_player_name("Alice;stop")
+    assert !is_valid_player_name("A_VERY_LONG_PLAYER_NAME")
+    assert !is_valid_player_name("")
+    assert is_valid_player_name("Alice_123")
+
+    // Invalid actor_name skips {PLAYER} interpolation and p; rule is skipped
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 2u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice\nstop")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Valid actor_name runs only the non-p; rule
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 3u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say welcome Alice"
+
+    // Pending queue cap at MAX_PENDING_TASKS (256)
+    for _ in 0u64..(MAX_PENDING_TASKS + 10u64) {
+        let _ = enqueue_or_run(mut ctx, 20u64, "say delayed")
+    }
+    assert count_pending_tasks(ctx) == MAX_PENDING_TASKS
+}

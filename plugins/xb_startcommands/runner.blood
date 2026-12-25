@@ -1,0 +1,603 @@
+/// Command rule parser, placeholder renderer, and delayed task queue for `xb_startcommands`.
+///
+/// Persistent plugin state stored inside `HotPluginContext`:
+/// - `lists["start_commands"]`: configured startup command specs
+/// - `lists["join_commands"]`: configured join command specs
+/// - `flags["seen:<lower_name>"]`: tracks players who have joined before (for `f;`)
+/// - `flags["perm:<lower_name>:<node>"]`: optional explicit permission override (for `perm=`)
+/// - `kv["pend:<tag>"]`: pending delayed command payload awaiting `HOT_EVENT_TASK`
+/// - `counters["next_task_id"]`: monotonic task tag counter
+namespace xb_startcommands
+
+pub const PLUGIN_VERSION_LABEL: str = "v1.0.0-alpha.1"
+pub const KEY_START_CMDS: str = "start_commands"
+pub const KEY_JOIN_CMDS: str = "join_commands"
+pub const KEY_NEXT_TASK_ID: str = "next_task_id"
+pub const KEY_VERSION: str = "version"
+pub const KEY_SEEN_PREFIX: str = "seen:"
+pub const KEY_PERM_PREFIX: str = "perm:"
+pub const KEY_PEND_PREFIX: str = "pend:"
+pub const TICKS_PER_SEC: u64 = 20u64
+pub const MAX_DELAY_SECS: f64 = 86400.0
+pub const MAX_DELAY_TICKS: u64 = 1728000u64
+pub const MAX_PENDING_TASKS: u64 = 256u64
+pub const MIN_OP_LEVEL: u8 = 2u8
+
+/// Parsed startup or join command rule.
+@derive(Eq, Show)
+pub struct ParsedCommand {
+    pub delay_ticks: u64,
+    pub first_join_only: bool,
+    pub as_player: bool,
+    pub perm: Option<str>,
+    pub command: str,
+}
+
+/// Returns an ASCII-lowercased heap-owned copy of `s`.
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        let lowered = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(lowered)
+    }
+    b.into_str_lossy()
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_prefix_ascii_ci(s: str, prefix: str) -> Option<str> {
+    let plen = prefix.len()
+    if s.len() < plen {
+        return .None
+    }
+    if !eq_ascii_ci(s[0..plen], prefix) {
+        return .None
+    }
+    .Some(s[plen..s.len()].clone())
+}
+
+priv fn strip_leading_slashes(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n && s.byte(start) == 47u8 {
+        start += 1u64
+    }
+    if start == 0u64 {
+        s.clone()
+    } else {
+        s[start..n].trim()
+    }
+}
+
+priv fn parse_delay_ticks(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let int_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if int_opt is .Some(secs) {
+        if secs > MAX_DELAY_TICKS / TICKS_PER_SEC {
+            return .Some(MAX_DELAY_TICKS)
+        }
+        return .Some(secs * TICKS_PER_SEC)
+    }
+    let float_opt: Option<f64> = try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(secs_f) = float_opt else {
+        return .None
+    }
+    if !(secs_f >= 0.0 && secs_f < 1.0e18) {
+        return .None
+    }
+    if secs_f >= MAX_DELAY_SECS {
+        return .Some(MAX_DELAY_TICKS)
+    }
+    let scaled = secs_f * 20.0 + 0.5
+    let ticks = scaled.to_u64()
+    if ticks > MAX_DELAY_TICKS {
+        .Some(MAX_DELAY_TICKS)
+    } else {
+        .Some(ticks)
+    }
+}
+
+/// Parses a v3 command rule specification.
+///
+/// Supported optional semicolon-delimited prefixes (case-insensitive):
+/// - `d=<sec>;` or `delay=<sec>;` — delay in seconds (`sec * 20` ticks)
+/// - `f;` or `first;` — run only on a player's first join
+/// - `p;` or `player;` — mark command as run-as-player
+/// - `perm=<node>;` — require permission node `<node>` on join
+pub fn parse_rule(raw: str) -> Option<ParsedCommand> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let delay_ticks: u64 = 0u64
+    let first_join_only = false
+    let as_player = false
+    let perm: Option<str> = .None
+    let rest = trimmed
+
+    while true {
+        let sep_idx = rest.find(";") catch { NotFound { .. } => std.u64.MAX }
+        if sep_idx == std.u64.MAX {
+            break
+        }
+        let prefix = rest[0..sep_idx].trim()
+        let after = rest[sep_idx + 1u64..rest.len()]
+        let consumed = false
+
+        let d_val: Option<str> = if strip_prefix_ascii_ci(prefix, "d=") is .Some(v) {
+            .Some(v)
+        } else {
+            strip_prefix_ascii_ci(prefix, "delay=")
+        }
+        if d_val is .Some(v) {
+            if parse_delay_ticks(v) is .Some(ticks) {
+                delay_ticks = ticks
+                consumed = true
+            }
+        } else if eq_ascii_ci(prefix, "f") || eq_ascii_ci(prefix, "first") {
+            first_join_only = true
+            consumed = true
+        } else if eq_ascii_ci(prefix, "p") || eq_ascii_ci(prefix, "player") {
+            as_player = true
+            consumed = true
+        } else if strip_prefix_ascii_ci(prefix, "perm=") is .Some(v) {
+            let node = v.trim()
+            if !node.is_empty() {
+                perm = .Some(xb_api.own_str(node))
+                consumed = true
+            }
+        }
+
+        if consumed {
+            rest = after.trim()
+        } else {
+            break
+        }
+    }
+
+    let cmd = strip_leading_slashes(rest.trim())
+    if cmd.is_empty() {
+        return .None
+    }
+    .Some(ParsedCommand {
+        delay_ticks,
+        first_join_only,
+        as_player,
+        perm,
+        command: xb_api.own_str(cmd),
+    })
+}
+
+/// Returns true when `name` is a valid Minecraft player name (`[A-Za-z0-9_]{1,16}`).
+pub fn is_valid_player_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 16u64 {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_under = b == 95u8
+        if !is_digit && !is_upper && !is_lower && !is_under {
+            return false
+        }
+    }
+    true
+}
+
+/// Substitutes `{PLAYER}`, `%player%`, `{UUID}`, and `%uuid%` placeholders.
+pub fn render_command(template: str, player_name: str, player_uuid: str) -> str {
+    let s1 = template.replace("{PLAYER}", player_name)
+    let s2 = s1.replace("%player%", player_name)
+    let s3 = s2.replace("{UUID}", player_uuid)
+    let s4 = s3.replace("%uuid%", player_uuid)
+    xb_api.own_str(s4)
+}
+
+pub fn seen_key(player_name: str) -> str {
+    let lower = ascii_lower(player_name)
+    xb_api.own_str("$KEY_SEEN_PREFIX$lower")
+}
+
+pub fn perm_flag_key(player_name: str, node: str) -> str {
+    let lower = ascii_lower(player_name)
+    xb_api.own_str("$KEY_PERM_PREFIX$lower:$node")
+}
+
+pub fn pending_key(tag: str) -> str {
+    xb_api.own_str("$KEY_PEND_PREFIX$tag")
+}
+
+/// Checks whether the current actor satisfies `perm=<node>;`.
+///
+/// Honors explicit `ctx.flags["perm:<lower_name>:<node>"]` entries first,
+/// falling back to `ctx.actor_op_level >= 2`.
+pub fn has_perm(ctx: xb_api.HotPluginContext, player_name: str, node: str) -> bool {
+    if node.is_empty() {
+        return true
+    }
+    let key = perm_flag_key(player_name, node)
+    if ctx.flags.lookup(key) is .Some(allowed) {
+        return allowed
+    }
+    ctx.actor_op_level >= MIN_OP_LEVEL
+}
+
+priv fn alloc_task_tag(mut ctx: xb_api.HotPluginContext) -> str {
+    let prev = ctx.counters.lookup(KEY_NEXT_TASK_ID) ?? 0i64
+    let next = prev + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_NEXT_TASK_ID), next)
+    xb_api.own_str("sc:$next")
+}
+
+/// Fires `command` immediately when `delay_ticks == 0`, or schedules it via
+/// `ScheduleAfter` and stores the payload in `ctx.kv["pend:<tag>"]`.
+/// Returns `true` if executed immediately, `false` if scheduled.
+pub fn enqueue_or_run(mut ctx: xb_api.HotPluginContext, delay_ticks: u64, command: str) -> bool {
+    if delay_ticks == 0u64 {
+        ctx.emit_run_console_command(command)
+        return true
+    }
+    if count_pending_tasks(ctx) >= MAX_PENDING_TASKS {
+        return false
+    }
+    let tag = alloc_task_tag(mut ctx)
+    ctx.kv.insert(pending_key(tag), xb_api.own_str(command))
+    ctx.emit_schedule_after(delay_ticks, tag)
+    false
+}
+
+priv fn clone_rule_list(ctx: xb_api.HotPluginContext, list_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if ctx.lists.get_view(list_key) is .Some(items) {
+        for i in 0..items.len() {
+            out.push(xb_api.own_str(items[i]))
+        }
+    }
+    out
+}
+
+/// Ensures baseline keys exist in `ctx` without overwriting existing state.
+pub fn ensure_state(mut ctx: xb_api.HotPluginContext) {
+    if !ctx.lists.contains(KEY_START_CMDS) {
+        ctx.lists.insert(xb_api.own_str(KEY_START_CMDS), [])
+    }
+    if !ctx.lists.contains(KEY_JOIN_CMDS) {
+        ctx.lists.insert(xb_api.own_str(KEY_JOIN_CMDS), [])
+    }
+    if !ctx.counters.contains(KEY_NEXT_TASK_ID) {
+        ctx.counters.insert(xb_api.own_str(KEY_NEXT_TASK_ID), 0i64)
+    }
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+}
+
+/// Dispatches all configured `start_commands` (respecting `d=<sec>;` delays).
+pub fn dispatch_start_commands(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let specs = clone_rule_list(ctx, KEY_START_CMDS)
+    let dispatched: u64 = 0u64
+    for i in 0..specs.len() {
+        let .Some(rule) = parse_rule(specs[i]) else {
+            continue
+        }
+        if rule.as_player {
+            continue
+        }
+        let _ = enqueue_or_run(mut ctx, rule.delay_ticks, rule.command)
+        dispatched += 1u64
+    }
+    dispatched
+}
+
+/// Dispatches matching `join_commands` for the joining actor and records `seen:<lower_name>`.
+pub fn dispatch_join_commands(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let actor_name = xb_api.own_str(ctx.actor_name)
+    let actor_uuid = xb_api.own_str(ctx.actor_uuid)
+    let has_name = !actor_name.is_empty()
+    let skey = if has_name { seen_key(actor_name) } else { "" }
+    let is_first_join = if has_name {
+        !(ctx.flags.lookup(skey) ?? false)
+    } else {
+        false
+    }
+
+    let specs = clone_rule_list(ctx, KEY_JOIN_CMDS)
+    let dispatched: u64 = 0u64
+    for i in 0..specs.len() {
+        let .Some(rule) = parse_rule(specs[i]) else {
+            continue
+        }
+        if rule.as_player {
+            continue
+        }
+        if rule.first_join_only && !is_first_join {
+            continue
+        }
+        if rule.perm is .Some(node) {
+            if !has_perm(ctx, actor_name, node) {
+                continue
+            }
+        }
+        let needs_player = rule.command.contains("{PLAYER}") || rule.command.contains("%player%")
+        if needs_player && !is_valid_player_name(actor_name) {
+            continue
+        }
+        let rendered = render_command(rule.command, actor_name, actor_uuid)
+        let _ = enqueue_or_run(mut ctx, rule.delay_ticks, rendered)
+        dispatched += 1u64
+    }
+
+    if has_name && is_first_join {
+        ctx.flags.insert(skey, true)
+    }
+    dispatched
+}
+
+/// Executes and cleans up a pending scheduled command on `HOT_EVENT_TASK`.
+/// Returns `true` if a matching `pend:<tag>` entry existed and was consumed.
+pub fn handle_task_event(mut ctx: xb_api.HotPluginContext) -> bool {
+    let tag = ctx.text_arg.trim()
+    if tag.is_empty() {
+        return false
+    }
+    let pkey = pending_key(tag)
+    let .Some(cmd) = ctx.kv.remove(pkey) else {
+        return false
+    }
+    if !cmd.is_empty() {
+        ctx.emit_run_console_command(cmd)
+    }
+    true
+}
+
+/// Validates and appends a command spec to the given rule list.
+/// Refuses `p;`/`player;` rules cleanly until a player-context dispatch action exists.
+pub fn add_rule(mut ctx: xb_api.HotPluginContext, list_key: str, spec: str) -> bool {
+    let trimmed = spec.trim()
+    let .Some(rule) = parse_rule(trimmed) else {
+        return false
+    }
+    if rule.as_player {
+        return false
+    }
+    let items = ctx.lists.remove(list_key) ?? []
+    items.push(xb_api.own_str(trimmed))
+    ctx.lists.insert(xb_api.own_str(list_key), items)
+    true
+}
+
+pub fn list_len(ctx: xb_api.HotPluginContext, list_key: str) -> u64 {
+    if ctx.lists.get_view(list_key) is .Some(items) {
+        items.len()
+    } else {
+        0u64
+    }
+}
+
+pub fn count_pending_tasks(ctx: xb_api.HotPluginContext) -> u64 {
+    let keys = ctx.kv.keys_view()
+    let count: u64 = 0u64
+    for i in 0..keys.len() {
+        if keys[i].starts_with(KEY_PEND_PREFIX) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Clears both rule lists while preserving `seen:*` flags and scheduled `pend:*` tasks.
+pub fn clear_rules(mut ctx: xb_api.HotPluginContext) -> (u64, u64) {
+    let start_n = list_len(ctx, KEY_START_CMDS)
+    let join_n = list_len(ctx, KEY_JOIN_CMDS)
+    ctx.lists.insert(xb_api.own_str(KEY_START_CMDS), [])
+    ctx.lists.insert(xb_api.own_str(KEY_JOIN_CMDS), [])
+    (start_n, join_n)
+}
+
+/// Formats a single parsed rule for `/ajstartcommands list`.
+pub fn format_rule_summary(rule: ParsedCommand) -> str {
+    let b = std.bytes.Bytes.new()
+    let has_flag = false
+    b.push_str("[")
+    if rule.delay_ticks > 0u64 {
+        b.push_str("d=")
+        b.push_u64(rule.delay_ticks)
+        b.push_str("t")
+        has_flag = true
+    }
+    if rule.first_join_only {
+        if has_flag { b.push_str(" ") }
+        b.push_str("f")
+        has_flag = true
+    }
+    if rule.as_player {
+        if has_flag { b.push_str(" ") }
+        b.push_str("p")
+        has_flag = true
+    }
+    if rule.perm is .Some(node) {
+        if has_flag { b.push_str(" ") }
+        b.push_str("perm=")
+        b.push_str(node)
+        has_flag = true
+    }
+    if !has_flag {
+        b.push_str("now")
+    }
+    b.push_str("] ")
+    b.push_str(rule.command)
+    b.into_str_lossy()
+}
+
+/// Formats a status listing of all configured rules and pending tasks.
+pub fn format_list_report(ctx: xb_api.HotPluginContext) -> str {
+    let b = std.bytes.Bytes.new()
+    let starts = clone_rule_list(ctx, KEY_START_CMDS)
+    let joins = clone_rule_list(ctx, KEY_JOIN_CMDS)
+    let pending = count_pending_tasks(ctx)
+
+    b.push_str("[StartCommands] start=")
+    b.push_u64(starts.len())
+    b.push_str(" join=")
+    b.push_u64(joins.len())
+    b.push_str(" pending=")
+    b.push_u64(pending)
+
+    for i in 0..starts.len() {
+        b.push_str("\n  start[")
+        b.push_u64(i)
+        b.push_str("]: ")
+        if parse_rule(starts[i]) is .Some(rule) {
+            b.push_str(format_rule_summary(rule))
+        } else {
+            b.push_str(starts[i])
+        }
+    }
+    for i in 0..joins.len() {
+        b.push_str("\n  join[")
+        b.push_u64(i)
+        b.push_str("]: ")
+        if parse_rule(joins[i]) is .Some(rule) {
+            b.push_str(format_rule_summary(rule))
+        } else {
+            b.push_str(joins[i])
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Matches `/ajstartcommands` or `/startcommands` and returns the trimmed trailing arguments.
+pub fn match_plugin_command(raw_cmd: str) -> Option<str> {
+    let trimmed = raw_cmd.trim()
+    let no_slash = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let space_idx = no_slash.find(" ") catch { NotFound { .. } => std.u64.MAX }
+    let head = if space_idx == std.u64.MAX {
+        no_slash
+    } else {
+        no_slash[0..space_idx]
+    }
+    if !eq_ascii_ci(head, "ajstartcommands") && !eq_ascii_ci(head, "startcommands") {
+        return .None
+    }
+    let tail = if space_idx == std.u64.MAX {
+        ""
+    } else {
+        no_slash[space_idx + 1u64..no_slash.len()].trim()
+    }
+    .Some(tail.clone())
+}
+
+/// Executes a `/ajstartcommands` or `/startcommands` subcommand.
+pub fn handle_admin_command(mut ctx: xb_api.HotPluginContext, args: str) {
+    ctx.handled_command = true
+    if ctx.actor_op_level < MIN_OP_LEVEL {
+        ctx.reply_text = xb_api.own_str("[StartCommands] Permission denied (requires op level 2+).")
+        return
+    }
+
+    let trimmed = args.trim()
+    if trimmed.is_empty() {
+        ctx.reply_text = xb_api.own_str(format_list_report(ctx))
+        return
+    }
+
+    let space_idx = trimmed.find(" ") catch { NotFound { .. } => std.u64.MAX }
+    let sub = if space_idx == std.u64.MAX {
+        trimmed
+    } else {
+        trimmed[0..space_idx]
+    }
+    let rest = if space_idx == std.u64.MAX {
+        ""
+    } else {
+        trimmed[space_idx + 1u64..trimmed.len()].trim()
+    }
+
+    if eq_ascii_ci(sub, "list") {
+        ctx.reply_text = xb_api.own_str(format_list_report(ctx))
+        return
+    }
+    if eq_ascii_ci(sub, "addstart") {
+        if rest.is_empty() {
+            ctx.reply_text = xb_api.own_str("[StartCommands] Usage: /ajstartcommands addstart <spec>")
+            return
+        }
+        if add_rule(mut ctx, KEY_START_CMDS, rest) {
+            let n = list_len(ctx, KEY_START_CMDS)
+            ctx.reply_text = xb_api.own_str("[StartCommands] Added start rule #$n: $rest")
+        } else if parse_rule(rest) is .Some(r) && r.as_player {
+            ctx.reply_text = xb_api.own_str("[StartCommands] Refused: p;/player; rules are not supported (no player-context dispatch).")
+        } else {
+            ctx.reply_text = xb_api.own_str("[StartCommands] Invalid command spec: $rest")
+        }
+        return
+    }
+    if eq_ascii_ci(sub, "addjoin") {
+        if rest.is_empty() {
+            ctx.reply_text = xb_api.own_str("[StartCommands] Usage: /ajstartcommands addjoin <spec>")
+            return
+        }
+        if add_rule(mut ctx, KEY_JOIN_CMDS, rest) {
+            let n = list_len(ctx, KEY_JOIN_CMDS)
+            ctx.reply_text = xb_api.own_str("[StartCommands] Added join rule #$n: $rest")
+        } else if parse_rule(rest) is .Some(r) && r.as_player {
+            ctx.reply_text = xb_api.own_str("[StartCommands] Refused: p;/player; rules are not supported (no player-context dispatch).")
+        } else {
+            ctx.reply_text = xb_api.own_str("[StartCommands] Invalid command spec: $rest")
+        }
+        return
+    }
+    if eq_ascii_ci(sub, "clear") {
+        let (s_n, j_n) = clear_rules(mut ctx)
+        ctx.reply_text = xb_api.own_str("[StartCommands] Cleared $s_n start and $j_n join rules.")
+        return
+    }
+    if eq_ascii_ci(sub, "runstart") {
+        let ran = dispatch_start_commands(mut ctx)
+        ctx.reply_text = xb_api.own_str("[StartCommands] Dispatched $ran start command(s).")
+        return
+    }
+    if eq_ascii_ci(sub, "reload") {
+        ensure_state(mut ctx)
+        let s_n = list_len(ctx, KEY_START_CMDS)
+        let j_n = list_len(ctx, KEY_JOIN_CMDS)
+        let p_n = count_pending_tasks(ctx)
+        ctx.reply_text = xb_api.own_str("[StartCommands] Reloaded $PLUGIN_VERSION_LABEL (start=$s_n, join=$j_n, pending=$p_n).")
+        return
+    }
+    ctx.reply_text = xb_api.own_str("[StartCommands] Usage: /ajstartcommands <addstart|addjoin|list|clear|runstart|reload>")
+}
